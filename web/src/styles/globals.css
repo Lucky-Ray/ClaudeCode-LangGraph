@@ -1,0 +1,40 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-zinc-900 text-zinc-100 antialiased;
+  }
+
+  /* Scrollbar styling */
+  ::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-zinc-700 rounded-full;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-zinc-600;
+  }
+}
+
+@layer components {
+  .tool-block-header {
+    @apply flex items-center gap-2 px-3 py-1.5 text-sm font-mono bg-zinc-800/50 text-zinc-400;
+  }
+
+  .tool-block-body {
+    @apply px-3 py-2 text-sm font-mono text-zinc-300 whitespace-pre-wrap break-all;
+  }
+
+  .tool-block-error {
+    @apply border-l-2 border-red-500 bg-red-500/5;
+  }
+}
