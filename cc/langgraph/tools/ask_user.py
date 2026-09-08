@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from cc.hitl import InterruptRequest, build_interrupt_payload
 from cc.langgraph.tools_base import CCBaseTool
 
 
@@ -37,7 +38,7 @@ class AskUserQuestionTool(CCBaseTool):
         try:
             from langgraph.types import interrupt
             # This will pause the graph execution and return control to the REPL
-            answer = interrupt({"question": question, "type": "ask_user"})
+            answer = interrupt(build_interrupt_payload(InterruptRequest(question=question)))
             return answer
         except Exception:
             pass

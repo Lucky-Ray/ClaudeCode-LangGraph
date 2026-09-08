@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import difflib
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from cc.langgraph.tools_base import CCBaseTool
+from cc.tools.path_guard import resolve_workspace_path
 
 
 class FileEditToolInput(BaseModel):
@@ -23,6 +25,11 @@ class FileEditTool(CCBaseTool):
     name: str = "Edit"
     description: str = "Performs exact string replacements in files."
     args_schema: type[FileEditToolInput] = FileEditToolInput
+    _workspace_root: str | None = PrivateAttr(default=None)
+
+    def __init__(self, workspace_root: str | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._workspace_root = workspace_root
 
     def _run(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
         raise NotImplementedError("Use _arun for async execution")
@@ -31,7 +38,10 @@ class FileEditTool(CCBaseTool):
         if not file_path:
             return "Error: file_path is required"
 
-        path = Path(file_path)
+        guard = resolve_workspace_path(file_path, workspace_root=self._workspace_root, mode="edit")
+        if not guard.allowed or guard.path is None:
+            return f"Error: {guard.reason}"
+        path = Path(guard.path)
         if not path.is_file():
             return f"Error: File does not exist: {file_path}"
 

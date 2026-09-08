@@ -61,6 +61,9 @@ class AgentState(TypedDict, total=False):
 
     messages: Annotated[list[BaseMessage], message_reducer]
     system_prompt: str
+    system_prompt_cacheable: str
+    system_prompt_dynamic: str
+    prompt_cache_hash: str
     turn_count: int
     max_turns: int
     current_max_tokens: int
@@ -71,3 +74,8 @@ class AgentState(TypedDict, total=False):
     last_error: str | None
     context_window: int
     compact_boundaries: list[dict[str, Any]]
+    rag_context: str          # Batch 35: RAG-retrieved memory text for system prompt
+    rag_query: str            # Batch 35: query used for RAG retrieval
+    rag_memory_mode: str      # "full" | "rag" | "hybrid" — controls routing to rag_retrieval node
+    experience_review_count: int
+    experience_retrieval: dict[str, Any]

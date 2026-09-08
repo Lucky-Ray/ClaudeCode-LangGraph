@@ -6,6 +6,7 @@ Verifies T1.3: QueryEvent types have meaningful repr.
 from cc.core.events import (
     CompactOccurred,
     ErrorEvent,
+    FinalOutputReady,
     TextDelta,
     ThinkingDelta,
     ToolResultReady,
@@ -13,6 +14,7 @@ from cc.core.events import (
     TurnComplete,
 )
 from cc.models.messages import Usage
+from cc.output.schema import FinalOutput
 
 
 class TestEventRepr:
@@ -49,6 +51,12 @@ class TestEventRepr:
         r = repr(e)
         assert "TurnComplete" in r
         assert "end_turn" in r
+
+    def test_final_output_ready_repr(self) -> None:
+        e = FinalOutputReady(final_output=FinalOutput(answer="done"))
+        r = repr(e)
+        assert "FinalOutputReady" in r
+        assert "done" in r
 
     def test_error_event_repr(self) -> None:
         e = ErrorEvent(message="API timeout", is_recoverable=True)

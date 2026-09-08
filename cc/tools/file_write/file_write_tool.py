@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from cc.tools.base import Tool, ToolResult, ToolSchema
+from cc.tools.path_guard import resolve_workspace_path
 
 FILE_WRITE_TOOL_NAME = "Write"
 
@@ -52,7 +53,10 @@ class FileWriteTool(Tool):
         if not file_path:
             return ToolResult(content="Error: file_path is required", is_error=True)
 
-        path = Path(file_path)
+        guard = resolve_workspace_path(file_path, mode="write")
+        if not guard.allowed or guard.path is None:
+            return ToolResult(content=f"Error: {guard.reason}", is_error=True)
+        path = Path(guard.path)
 
         # Create parent directories
         try:

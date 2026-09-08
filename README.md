@@ -1,168 +1,75 @@
-# Zero
+# AgentGuard
 
-用 ~5000 行 Python 还原 CC 的核心 Agent Runtime。
+安全可审计的自进化 Coding Agent Runtime。
 
-## 这是什么
+这是一个基于 Python 与 LangGraph 的 Coding Agent 运行时实验项目。它保留模型对具体编码步骤的动态决策，同时把工具执行、安全边界、经验复用和可观测性组织成可检查的运行链路。
 
-CC 是 Anthropic 官方的 AI 编程 CLI，它的本质是一个 **tool-use agent loop**：模型读代码、改文件、跑命令、自主决策，循环往复直到任务完成。
+## 核心能力
 
-这个项目从 TypeScript 源码（1884 个文件、38 万行）中，提取并翻译了核心运行时逻辑，用纯 Python 实现了一个功能对齐的 Agent CLI。
+- **工具并发与分层沙箱**：工具按本次参数声明并发安全；连续只读调用并发执行，写调用形成顺序屏障。Bash 支持 `local`、`restricted`、`docker` 三种后端，Docker 模式默认断网、根文件系统只读、去除 capabilities、禁止提权，探测失败不会静默降级。
+- **自进化闭环**：从纠错和成功模式中提取经验，按用户与项目作用域写入 Markdown；后续任务通过关键词、向量或混合检索以 advisory context 方式注入。经验晋升 Skill 前需要内容扫描、隔离和显式审批。
+- **审计与链路追踪**：Audit Recorder 记录节点状态增量、工具调用、Guard 和沙箱判决；Trace Span 映射到 OTel `gen_ai.*` 语义字段，支持本地导出和 OTLP。
 
-**不是封装 API 的 wrapper，是完整还原了 agent 内核。**
+## 架构概览
 
-## 还原了什么
+```text
+请求入口
+  -> compact_check
+  -> rag_retrieval（可按配置跳过）
+  -> agent
+       -> tools -> memory_extract -> experience_review -> 下一轮
+       -> error_recovery -> 重试/压缩/结束
+  -> 结果
 
-| 能力 | 状态 | 说明 |
-|------|------|------|
-| Agent Loop（状态机） | ✅ | 多轮 tool-use 循环，流式响应，错误恢复，自动重试 |
-| 12 个内置工具 | ✅ | Bash、Read、Edit、Write、Glob、Grep、Agent、WebFetch、AskUser、Task 系列 |
-| System Prompt 体系 | ✅ | 11 段动态拼装，含完整 Memory 行为指导 |
-| CLAUDE.md 加载 | ✅ | 目录层级遍历 + `@include` 递归展开 |
-| 自动上下文压缩 | ✅ | Token 预算监控，超限自动 compact，长对话不崩 |
-| Memory 系统 | ✅ | 四类记忆分类、MEMORY.md 索引、后台异步提取 |
-| MCP 协议支持 | ✅ | stdio 传输、动态工具注册、多 server 并行 |
-| 工具编排引擎 | ✅ | 并发/串行分批、流式执行器、unknown tool 容错 |
-| Hooks 系统 | ✅ | PreToolUse/PostToolUse 拦截，shell 命令执行 |
-| Skills 系统 | ✅ | frontmatter 定义、slash 命令触发、prompt 注入 |
-| Session 持久化 | ✅ | 会话保存/恢复、历史记录 |
-| REPL + Print 模式 | ✅ | 交互式循环 + 单次管道模式 |
-
-## 架构
-
-```
-cc/                          5138 行，66 个文件
-├── core/          343 行    Agent 内核：query_loop 状态机、事件流、状态转换
-├── api/           314 行    Anthropic API：流式调用、客户端管理、token 统计
-├── models/        545 行    数据模型：消息类型、content blocks、API 规范化
-├── prompts/       533 行    System Prompt：11 段文本 + 动态拼装 + Memory 指导
-├── tools/        1432 行    12 个工具实现 + 编排引擎 + 流式执行器
-├── compact/       159 行    上下文压缩：token 预算监控、摘要生成
-├── memory/        312 行    记忆系统：加载/保存/提取/索引
-├── mcp/           259 行    MCP 协议：stdio 客户端、工具桥接
-├── hooks/         157 行    Hooks：配置加载、PreToolUse/PostToolUse
-├── skills/        100 行    Skills：定义加载、slash 命令注册
-├── session/       280 行    会话管理：持久化、历史记录
-├── commands/       92 行    Slash 命令：/clear /compact /model /help /cost
-├── ui/             96 行    终端渲染：Rich 流式输出
-└── main.py        473 行    入口：REPL 循环、模块组装
-
-tests/                       2843 行，43 个文件，218 个测试用例
+旁路：Audit Recorder 记录决策证据；Trace Span 记录阶段耗时。
 ```
 
-### 核心数据流
-
-```
-用户输入
-  → main.py 追加到 messages（transcript）
-  → query_loop 发送到 Claude API
-  → 流式接收：TextDelta / ToolUseBlock / TurnComplete
-  → 如果有 tool_use → 编排引擎并发执行 → tool_result 塞回 transcript → 再调 API
-  → 循环直到 end_turn
-  → 渲染输出，等待下一轮输入
-```
-
-一次用户输入可以触发多轮模型调用和多次工具执行——这就是 agent，不是 chatbot。
+Graph 描述的是稳定的运行时生命周期，不是预先规定“先读哪个文件、再改哪个函数”。具体编码计划仍由模型动态决定。
 
 ## 快速开始
 
-### 环境要求
-
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/)
-
-### 安装
+环境要求：Python 3.12+。依赖安装方式沿用仓库中的 `pyproject.toml`：
 
 ```bash
-cd cc-python-claude
-uv sync
+uv sync --extra all
+export ANTHROPIC_API_KEY=你的密钥
+uv run python -m cc --use-langgraph
 ```
 
-### 配置 API Key
+也可以使用原有 CLI、打印模式或 Web 入口，具体参数以 `cc/main.py` 和 `docs/` 为准。
+
+### Bash 后端
+
+默认后端是 `local`，它不是隔离边界。需要更强执行隔离时显式配置：
 
 ```bash
-# 环境变量
-export ANTHROPIC_API_KEY=sk-ant-...
-
-# 或项目 .env 文件
-echo "ANTHROPIC_API_KEY=sk-ant-..." > .env
+export CC_BASH_BACKEND=docker
+export CC_BASH_DOCKER_NETWORK=none
 ```
 
-### 启动
+Docker 后端不可用时会拒绝执行，不会自动回退到宿主机。项目目录会以可写 `/workspace` 挂载，这是 Coding Agent 修改代码的必要能力，也应被视为安全边界的一部分。
+
+## 自进化机制评测
+
+仓库提供离线机制基准：
 
 ```bash
-# REPL 交互模式
-uv run python -m cc
-
-# 单次问答（管道模式）
-echo "用 Python 写一个快排" | uv run python -m cc -p
-
-# 指定模型
-uv run python -m cc --model claude-haiku-4-5-20251001
-
-# 恢复会话
-uv run python -m cc -c <session-id>
+uv run python -m cc.bench.self_evolution_bench
 ```
 
-### 测试
+它覆盖经验捕获、瞬时故障过滤、Recall@1、作用域隔离、`off/all/subset` 注入契约、恶意提案隔离、审批阻断、干净提案放行和生命周期完整性。该基准调用真实存储、检索、提案和 Skill loader，但不调用真实模型，因此只能证明机制闭环，不能直接证明编码任务成功率提升。结果见 [`self_evolution_eval_report.md`](self_evolution_eval_report.md)。
 
-```bash
-uv run pytest tests/unit/ -v
-```
+## 重要边界
 
-## Web UI
+- CLI 默认仍兼容旧循环，使用 `--use-langgraph` 才进入新的 LangGraph REPL；Web 入口使用图运行时。
+- 当前复盘是规则信号提取与确定性经验生成，不是模型训练或 LLM 自主修改核心代码。
+- Restricted 后端仍运行在宿主机，不是硬隔离；Docker 根文件系统只读，但 `/workspace` 挂载可写。
+- 普通 LangGraph REPL/Web 的逐请求 Audit finalize/save 和 RAG 独立 Span 仍是后续完善点。
 
-除了 CLI 模式，项目还提供 Web 前端（Claude.ai 风格），通过浏览器与 Agent 交互。
+## 项目资料
 
-### 架构
+- [架构映射文档](docs/00_架构映射.md)
+- [测试目录](tests/)
+- [自进化评测报告](self_evolution_eval_report.md)
 
-```
-Browser (React + Vite) ←SSE/REST→ FastAPI Server → stream_graph_events() → LangGraph → Claude API
-                                  ↕
-                              JSONL Sessions (与 CLI 共享)
-```
-
-### 安装 Web 依赖
-
-```bash
-# 后端
-uv sync --extra web
-
-# 前端
-cd web && npm install
-```
-
-### 启动开发模式
-
-```bash
-# 终端 1：后端（端口 8000）
-make dev-server
-
-# 终端 2：前端（端口 5173，自动代理 /api → 8000）
-make dev-frontend
-```
-
-打开浏览器访问 `http://localhost:5173` 即可使用。
-
-### 生产部署
-
-```bash
-# 构建前端
-make build-frontend
-
-# 启动后端（同时服务 API + 静态前端）
-uv run uvicorn cc.server.app:create_app --factory --port 8000
-```
-
-### API 文档
-
-- 交互式 Swagger UI：`http://localhost:8000/docs`
-- SSE 事件类型参考：[docs/api/events.md](docs/api/events.md)
-- 端点参考：[docs/api/endpoints.md](docs/api/endpoints.md)
-- 人机交互流程：[docs/api/human-in-the-loop.md](docs/api/human-in-the-loop.md)
-
-## 交流
-
-对 CC 源码还原或 Agent Runtime 感兴趣可以扫二维码，进 CC 讨论群：
-
-<img src="assets/wechat.png" width="300">
-
+本项目是个人学习与工程验证项目，不代表 Anthropic Claude Code 或其他商业 Coding Agent 的官方实现。

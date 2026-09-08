@@ -46,14 +46,19 @@ class AgentTool(CCBaseTool):
         child_tools = [t for t in self.parent_tools if t.name != "Agent"]
 
         try:
-            from cc.langgraph.graph import build_agent_graph
+            from cc.compiler.compiler import PlanCompiler
+            from cc.compiler.plan import Plan
+            from cc.compiler.templates.registry import build_default_registry
             from cc.langgraph.state import AgentState
             from cc.langgraph.chat_model import create_chat_model
             from cc.prompts.sections import DEFAULT_AGENT_PROMPT
             from langchain_core.messages import HumanMessage
 
-            # Build sub-agent graph
-            sub_graph = build_agent_graph(tools=child_tools)
+            registry = build_default_registry()
+            compiler = PlanCompiler(registry)
+            default_plan = Plan(workflow="default", params={"tools": child_tools})
+            compiled = compiler.compile(default_plan, guard_policy=None)
+            sub_graph = compiled.graph
 
             # Invoke sub-agent
             result = await sub_graph.ainvoke(

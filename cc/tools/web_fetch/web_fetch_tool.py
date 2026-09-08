@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from cc.tools.artifacts import externalize_text_if_large
 from cc.tools.base import Tool, ToolResult, ToolSchema
 
 logger = logging.getLogger(__name__)
@@ -59,11 +60,6 @@ class WebFetchTool(Tool):
                 content_type = response.headers.get("content-type", "")
                 body = response.text
 
-                # Truncate if too large
-                if len(body.encode("utf-8")) > MAX_CONTENT_BYTES:
-                    body = body[:MAX_CONTENT_BYTES // 4]
-                    body += f"\n\n... (content truncated, exceeded {MAX_CONTENT_BYTES} bytes)"
-
                 # Try HTML → Markdown conversion
                 if "text/html" in content_type:
                     try:
@@ -73,6 +69,11 @@ class WebFetchTool(Tool):
                     except ImportError:
                         pass  # markdownify not installed, return raw HTML
 
+                body, _artifact = externalize_text_if_large(
+                    body,
+                    threshold_bytes=MAX_CONTENT_BYTES,
+                    preview_chars=MAX_CONTENT_BYTES // 4,
+                )
                 return ToolResult(content=body)
 
         except httpx.HTTPStatusError as e:

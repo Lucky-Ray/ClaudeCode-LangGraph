@@ -25,7 +25,7 @@ class TestBuildSystemPrompt:
         result = build_system_prompt("/tmp", "claude-sonnet-4-20250514")
         assert isinstance(result, list)
         assert all(isinstance(s, str) for s in result)
-        assert len(result) >= 7  # At least the static sections + env
+        assert len(result) >= 2  # Static block + dynamic sections
 
     def test_contains_static_sections(self) -> None:
         result = build_system_prompt("/tmp", "claude-sonnet-4-20250514")
@@ -50,6 +50,18 @@ class TestBuildSystemPrompt:
         result = build_system_prompt("/tmp", "m")
         joined = "\n".join(result)
         assert "Codebase and user instructions" not in joined
+
+    def test_skills_summary_injected(self) -> None:
+        summary = "# Available Skills\n\n- **commit** — Create a git commit"
+        result = build_system_prompt("/tmp", "m", skills_summary=summary)
+        joined = "\n".join(result)
+        assert "Available Skills" in joined
+        assert "commit" in joined
+
+    def test_no_skills_section_when_none(self) -> None:
+        result = build_system_prompt("/tmp", "m")
+        joined = "\n".join(result)
+        assert "Available Skills" not in joined
 
     def test_memory_prompt_injected(self) -> None:
         """Memory prompt includes full behavioral instructions when memory_dir is set."""

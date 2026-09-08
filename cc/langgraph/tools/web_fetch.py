@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from cc.langgraph.tools_base import CCBaseTool
+from cc.tools.artifacts import externalize_text_if_large, serialize_output_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,17 @@ class WebFetchTool(CCBaseTool):
         raise NotImplementedError("Use _arun for async execution")
 
     async def _arun(self, url: str) -> str:
+        content, _metadata = await self._fetch_with_metadata(url)
+        return content
+
+    async def ainvoke_with_metadata(self, tool_input: dict[str, Any]) -> dict[str, Any]:
+        """Fetch a URL and return rendered content plus artifact metadata."""
+        content, metadata = await self._fetch_with_metadata(str(tool_input.get("url", "")))
+        return {"content": content, "metadata": metadata}
+
+    async def _fetch_with_metadata(self, url: str) -> tuple[str, dict[str, Any]]:
         if not url:
-            return "Error: url is required"
+            return "Error: url is required", {"is_error": True}
 
         import httpx
 
@@ -45,10 +55,6 @@ class WebFetchTool(CCBaseTool):
                 content_type = response.headers.get("content-type", "")
                 body = response.text
 
-                if len(body.encode("utf-8")) > MAX_CONTENT_BYTES:
-                    body = body[:MAX_CONTENT_BYTES // 4]
-                    body += f"\n\n... (content truncated, exceeded {MAX_CONTENT_BYTES} bytes)"
-
                 if "text/html" in content_type:
                     try:
                         from markdownify import markdownify
@@ -56,11 +62,20 @@ class WebFetchTool(CCBaseTool):
                     except ImportError:
                         pass
 
-                return body
+                body, artifact = externalize_text_if_large(
+                    body,
+                    threshold_bytes=MAX_CONTENT_BYTES,
+                    preview_chars=MAX_CONTENT_BYTES // 4,
+                )
+                metadata: dict[str, Any] = {"is_error": False}
+                serialized = serialize_output_artifact(artifact)
+                if serialized is not None:
+                    metadata["artifact"] = serialized
+                return body, metadata
 
         except httpx.HTTPStatusError as e:
-            return f"HTTP error {e.response.status_code}: {e}"
+            return f"HTTP error {e.response.status_code}: {e}", {"is_error": True}
         except httpx.ConnectError:
-            return f"Error: Could not connect to {url}"
+            return f"Error: Could not connect to {url}", {"is_error": True}
         except Exception as e:
-            return f"Error fetching URL: {e}"
+            return f"Error fetching URL: {e}", {"is_error": True}

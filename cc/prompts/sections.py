@@ -236,18 +236,68 @@ Memory is one of several persistence mechanisms available to you as you assist t
 - When to use or update tasks instead of memory: When you need to break your work in current conversation into discrete steps or keep track of your progress use tasks instead of saving to memory. Tasks are great for persisting information about the work that needs to be done in the current conversation, but memory should be reserved for information that will be useful in future conversations."""
 
 
-def build_memory_prompt(memory_dir: str, entrypoint_content: str | None = None) -> str:
-    """Build the full memory behavioral instructions for the system prompt.
+# RAG mode concise memory instruction (~300 tokens, replaces full 11-section ~2000 tokens)
+RAG_MEMORY_INSTRUCTION_TEMPLATE = """# Memory
 
-    Corresponds to TS: memdir/memdir.ts buildMemoryLines() + buildMemoryPrompt().
+You have a persistent memory system at `{memory_dir}`. Memories are scoped to this project and saved across sessions.
 
-    Args:
-        memory_dir: Absolute path to the memory directory.
-        entrypoint_content: Content of MEMORY.md if it exists.
+## How memories work in this conversation
 
-    Returns:
-        Complete memory prompt section ready for system prompt injection.
+- High-priority memories (user preferences and feedback rules) are always loaded into your context.
+- Other memories (project context, references, past conversation snippets) are retrieved on-demand when relevant to your current task — see "## Relevant memories" below if any were retrieved this turn.
+- To save a new memory, write a markdown file in the memory directory with frontmatter `---\\nname: ...\\ntype: user|feedback|project|reference\\n---` followed by the content. Then update MEMORY.md with a one-line index entry.
+
+## When to save
+
+- **user**: who the user is, their role, expertise, preferences
+- **feedback**: corrections or confirmations on how to approach work — record from both
+- **project**: ongoing work, decisions, deadlines (use absolute dates)
+- **reference**: pointers to external systems (Linear, Slack, dashboards)
+
+## When NOT to save
+
+- Code patterns, file paths, or anything derivable from the current code
+- Git history, debug recipes, ephemeral task state
+- Anything already in CLAUDE.md
+
+## Trust but verify
+
+A memory is a claim from when it was written. Before acting on a memory that names a file, function, or flag — verify it still exists.
+"""
+
+
+MAX_RAG_ENTRYPOINT_LINES = 50
+
+
+def _build_rag_memory_prompt(memory_dir: str, entrypoint_content: str | None = None) -> str:
+    """Build concise RAG-mode memory prompt (~300 tokens + index summary)."""
+    sections = [RAG_MEMORY_INSTRUCTION_TEMPLATE.format(memory_dir=memory_dir)]
+
+    # MEMORY.md index (concise — only first 50 lines)
+    if entrypoint_content and entrypoint_content.strip():
+        lines = entrypoint_content.strip().split("\n")
+        if len(lines) > MAX_RAG_ENTRYPOINT_LINES:
+            truncated = "\n".join(lines[:MAX_RAG_ENTRYPOINT_LINES])
+            sections.append(f"## {ENTRYPOINT_NAME}\n\n{truncated}")
+        else:
+            sections.append(f"## {ENTRYPOINT_NAME}\n\n{entrypoint_content.strip()}")
+    else:
+        sections.append(f"## {ENTRYPOINT_NAME}\n\nYour {ENTRYPOINT_NAME} is currently empty.")
+
+    return "\n\n".join(sections)
+
+
+def build_memory_prompt(memory_dir: str, entrypoint_content: str | None = None, rag_mode: bool = False) -> str:
+    """Build memory behavioral instructions for the system prompt.
+
+    In rag_mode (rag_memory_mode != "full"), outputs a concise ~300-token
+    instruction instead of the full 11-section ~2000-token version, plus
+    only injects MEMORY.md index (not full content).
     """
+    if rag_mode:
+        return _build_rag_memory_prompt(memory_dir, entrypoint_content)
+
+    # Full mode — original behavior below
     # 对应 TS: memdir/memdir.ts DIR_EXISTS_GUIDANCE
     dir_exists_guidance = (
         "This directory already exists — write to it directly with the "

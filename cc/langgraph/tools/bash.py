@@ -6,19 +6,17 @@ Changes: Tool ABC -> CCBaseTool(BaseTool), get_schema() -> Pydantic args_schema,
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import logging
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from cc.langgraph.tools_base import CCBaseTool
-
-logger = logging.getLogger(__name__)
-
-MAX_OUTPUT_BYTES = 200_000
-DEFAULT_TIMEOUT_MS = 120_000
+from cc.tools.bash.backend import DEFAULT_TIMEOUT_MS, clamp_timeout_ms, run_bash_command
+from cc.tools.bash.backend import (
+    run_bash_command_with_result,
+    serialize_bash_sandbox_decision,
+)
+from cc.tools.bash.risk import assess_bash_security_risk
 
 _READ_ONLY_SINGLE = frozenset([
     "ls", "cat", "head", "tail", "wc", "du", "df", "file", "stat",
@@ -41,11 +39,14 @@ class BashToolInput(BaseModel):
 class BashTool(CCBaseTool):
     """Execute shell commands."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     name: str = "Bash"
     description: str = "Executes a given bash command and returns its output."
     args_schema: type[BashToolInput] = BashToolInput
 
     cwd: str | None = None
+    backend: Any = None
 
     def is_concurrency_safe(self, tool_input: dict[str, Any]) -> bool:
         """Read-only commands are concurrency safe.
@@ -66,49 +67,35 @@ class BashTool(CCBaseTool):
 
     async def _arun(self, command: str, timeout: int = DEFAULT_TIMEOUT_MS, description: str = "") -> str:
         """Execute a bash command asynchronously."""
-        timeout_ms = min(timeout, 600_000)
-        timeout_s = timeout_ms / 1000.0
+        timeout_ms = clamp_timeout_ms(timeout)
 
         if not command.strip():
             return "Error: empty command"
 
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.cwd,
-            )
+        content, _ = await run_bash_command(
+            command,
+            cwd=self.cwd,
+            timeout_ms=timeout_ms,
+            backend=self.backend,
+        )
+        return content
 
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout_s
-                )
-            except TimeoutError:
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
-                except (TimeoutError, ProcessLookupError):
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                return f"Command timed out after {timeout_ms}ms"
+    async def ainvoke_with_metadata(self, tool_input: dict[str, Any]) -> dict[str, Any]:
+        """Execute Bash and return rendered content plus audit metadata."""
+        command = tool_input.get("command", "")
+        timeout_ms = clamp_timeout_ms(tool_input.get("timeout", DEFAULT_TIMEOUT_MS))
+        if not command.strip():
+            return {"content": "Error: empty command", "metadata": {}}
 
-            stdout = stdout_bytes.decode("utf-8", errors="replace")
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
-
-            output = stdout
-            if stderr:
-                output = f"{stdout}\n{stderr}" if stdout else stderr
-
-            if len(output.encode("utf-8")) > MAX_OUTPUT_BYTES:
-                truncated = output[:MAX_OUTPUT_BYTES // 4]
-                output = f"{truncated}\n\n... (output truncated, exceeded {MAX_OUTPUT_BYTES} bytes)"
-
-            exit_code = proc.returncode or 0
-            if exit_code != 0:
-                output = f"{output}\n\nExit code: {exit_code}" if output else f"Exit code: {exit_code}"
-
-            return output or "(no output)"
-
-        except Exception as e:
-            return f"Error executing command: {e}"
+        content, is_error, raw = await run_bash_command_with_result(
+            command,
+            cwd=self.cwd,
+            timeout_ms=timeout_ms,
+            backend=self.backend,
+        )
+        metadata: dict[str, Any] = {"is_error": is_error}
+        sandbox = serialize_bash_sandbox_decision(raw.sandbox)
+        if sandbox is not None:
+            metadata["sandbox"] = sandbox
+        metadata["security_risk"] = assess_bash_security_risk(command)
+        return {"content": content, "metadata": metadata}

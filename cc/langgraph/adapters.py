@@ -13,6 +13,8 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from cc.prompts.cache_boundary import join_prompt_sections, split_prompt_at_boundary, strip_cache_control_markers
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,9 +34,23 @@ def to_lc_messages(messages: list[Any]) -> list[BaseMessage]:
         if msg_type == "user":
             content = msg.content
             if isinstance(content, list):
-                # Has content blocks (text, tool_result, image)
-                lc_content = _convert_user_content_blocks(content)
-                result.append(HumanMessage(content=lc_content))
+                # Check if this is a tool result message (saved from ToolMessage)
+                tool_result_blocks = [b for b in content if getattr(b, "type", None) == "tool_result"]
+                if tool_result_blocks:
+                    for trb in tool_result_blocks:
+                        tm_content = _tool_result_content_to_str(trb.content)
+                        result.append(ToolMessage(
+                            content=tm_content,
+                            tool_call_id=trb.tool_use_id,
+                            status="error" if trb.is_error else "success",
+                        ))
+                    # Also emit any text blocks as HumanMessage
+                    text_blocks = [b for b in content if getattr(b, "type", None) == "text"]
+                    if text_blocks:
+                        result.append(HumanMessage(content=" ".join(b.text for b in text_blocks)))
+                else:
+                    lc_content = _convert_user_content_blocks(content)
+                    result.append(HumanMessage(content=lc_content))
             else:
                 result.append(HumanMessage(content=content))
 
@@ -154,34 +170,67 @@ def to_tool_message(tool_call_id: str, result: Any) -> ToolMessage:
     return ToolMessage(
         content=content,
         tool_call_id=tool_call_id,
-        status="error" if is_error else "tool",
+        status="error" if is_error else "success",
         name=getattr(result, "name", None),
     )
 
 
-def prepare_model_messages(messages: list[BaseMessage], system_prompt: str) -> list[BaseMessage]:
+def prepare_model_messages(
+    messages: list[BaseMessage],
+    system_prompt: str,
+    *,
+    system_prompt_cacheable: str | None = None,
+    system_prompt_dynamic: str | None = None,
+    enable_upstream_cache: bool = True,
+) -> list[BaseMessage]:
     """Prepare messages for model invocation.
 
     Adds system prompt and normalizes the message sequence.
+    When cacheable/dynamic sections are provided, emits Anthropic-style
+    cache_control on the stable prefix (OpenClaw / Hermes alignment).
     """
-    from cc.models.messages import normalize_messages_for_api
-    from cc.langgraph.adapters import to_internal_messages
+    cacheable = (system_prompt_cacheable or "").strip()
+    dynamic = (system_prompt_dynamic or "").strip()
+    if not cacheable and not dynamic:
+        cacheable, dynamic = split_prompt_at_boundary(system_prompt)
+        if not dynamic and system_prompt.strip():
+            cacheable = system_prompt.strip()
 
-    # Convert to internal format for normalization
-    internal = to_internal_messages(messages)
+    result: list[BaseMessage] = []
+    if enable_upstream_cache and cacheable:
+        blocks: list[dict[str, object]] = [
+            {
+                "type": "text",
+                "text": cacheable,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        if dynamic:
+            blocks.append({"type": "text", "text": dynamic})
+        result.append(SystemMessage(content=blocks))
+    else:
+        joined = join_prompt_sections(cacheable, dynamic) if dynamic else cacheable
+        result.append(SystemMessage(content=joined or system_prompt))
 
-    # Use existing normalization logic
-    api_dicts = normalize_messages_for_api(internal)
-
-    # Convert back to LangChain messages
-    result = [SystemMessage(content=system_prompt)]
-    for d in api_dicts:
-        role = d.get("role", "")
-        content = d.get("content", "")
-        if role == "user":
-            result.append(HumanMessage(content=content))
-        elif role == "assistant":
-            result.append(AIMessage(content=content))
+    for msg in strip_cache_control_markers(messages):
+        if isinstance(msg, SystemMessage):
+            # Skip system messages — we already added one
+            continue
+        # Ensure content is a plain string for API compatibility
+        if isinstance(msg, AIMessage) and isinstance(msg.content, list):
+            # Extract text from list[dict] content blocks (Fireworks format)
+            text_parts = []
+            for block in msg.content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text_parts.append(block.get("text", ""))
+            result.append(AIMessage(
+                content=" ".join(text_parts) if text_parts else "",
+                tool_calls=msg.tool_calls,
+                additional_kwargs=msg.additional_kwargs,
+                response_metadata=msg.response_metadata,
+            ))
+        else:
+            result.append(msg)
 
     return result
 
@@ -212,9 +261,6 @@ def _convert_user_content_blocks(blocks: list[Any]) -> str | list[dict]:
         block_type = getattr(block, "type", None)
         if block_type == "text":
             return block.text  # Simple text, return as string
-        elif block_type == "tool_result":
-            # ToolResultBlock -> will be handled separately
-            pass
         elif block_type == "image":
             result.append({
                 "type": "image",
@@ -227,17 +273,42 @@ def _convert_user_content_blocks(blocks: list[Any]) -> str | list[dict]:
     return result if result else str(blocks)
 
 
+def _tool_result_content_to_str(content: str | list[Any]) -> str:
+    """Convert ToolResultBlock.content back to a plain string for ToolMessage."""
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for item in content:
+        if hasattr(item, "text") and item.text:
+            parts.append(item.text)
+    return "\n".join(parts) if parts else str(content)
+
+
 def _convert_assistant_content(blocks: list[Any]) -> str | list[dict]:
-    """Convert internal AssistantContentBlock list to LangChain AIMessage content."""
+    """Convert internal AssistantContentBlock list to LangChain AIMessage content.
+
+    Handles both internal block objects (TextBlock, ThinkingBlock) and
+    raw dicts from compatible APIs (Fireworks etc.) where AIMessage.content
+    is list[dict] with {'type': 'text', 'text': ...} or {'type': 'thinking', ...}.
+    """
     text_parts: list[str] = []
     for block in blocks:
-        block_type = getattr(block, "type", None)
-        if block_type == "text":
-            text_parts.append(block.text)
-        elif block_type == "thinking":
-            text_parts.append(f"<thinking>{block.thinking}</thinking>")
-        elif block_type == "redacted_thinking":
-            pass  # Redacted thinking is not displayable
+        if isinstance(block, dict):
+            block_type = block.get("type")
+            if block_type == "text":
+                text_parts.append(block.get("text", ""))
+            elif block_type == "thinking":
+                text_parts.append(f"<thinking>{block.get('thinking', '')}</thinking>")
+            elif block_type == "redacted_thinking":
+                pass
+        else:
+            block_type = getattr(block, "type", None)
+            if block_type == "text":
+                text_parts.append(block.text)
+            elif block_type == "thinking":
+                text_parts.append(f"<thinking>{block.thinking}</thinking>")
+            elif block_type == "redacted_thinking":
+                pass
 
     return "\n".join(text_parts) if text_parts else ""
 
@@ -321,20 +392,37 @@ def _reconstruct_usage(msg: AIMessage) -> Any:
 
 
 def _reconstruct_assistant_content(msg: AIMessage) -> list[Any]:
-    """Reconstruct internal AssistantContentBlock list from AIMessage."""
+    """Reconstruct internal AssistantContentBlock list from AIMessage.
+
+    Handles both str content (Anthropic native) and list[dict] content
+    (Fireworks/compatible APIs).
+    """
     from cc.models.content_blocks import TextBlock, ToolUseBlock
 
     blocks: list[Any] = []
 
-    # Text content
-    if msg.content:
+    # Text/thinking content — str or list[dict]
+    # Note: do NOT guard with `if msg.content:` — empty string "" is falsy
+    # and would skip creating a TextBlock, producing AssistantMessage(content=[]).
+    if isinstance(msg.content, str):
         blocks.append(TextBlock(text=msg.content))
+    elif isinstance(msg.content, list):
+        for item in msg.content:
+            if isinstance(item, dict):
+                if item.get("type") == "text":
+                    blocks.append(TextBlock(text=item.get("text", "")))
+                elif item.get("type") == "thinking":
+                    from cc.models.content_blocks import ThinkingBlock
+                    blocks.append(ThinkingBlock(thinking=item.get("thinking", ""), signature=item.get("signature", "")))
+                elif item.get("type") == "redacted_thinking":
+                    from cc.models.content_blocks import RedactedThinkingBlock
+                    blocks.append(RedactedThinkingBlock(data=item.get("data", "")))
 
     # Tool use blocks
     for tc in msg.tool_calls:
         blocks.append(ToolUseBlock(id=tc["id"], name=tc["name"], input=tc["args"]))
 
-    # Thinking blocks from additional_kwargs
+    # Thinking blocks from additional_kwargs (Anthropic native format)
     thinking_blocks = msg.additional_kwargs.get("thinking_blocks", [])
     from cc.models.content_blocks import ThinkingBlock, RedactedThinkingBlock
 
@@ -345,7 +433,7 @@ def _reconstruct_assistant_content(msg: AIMessage) -> list[Any]:
         elif tb.get("type") == "redacted_thinking":
             thinking_list.append(RedactedThinkingBlock(data=tb["data"]))
 
-    # Thinking blocks come before text/tool blocks
+    # Thinking blocks come before text/tool blocks (only for additional_kwargs)
     return thinking_list + blocks
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import anthropic
@@ -44,6 +45,7 @@ async def stream_response(
     model: str = "claude-sonnet-4-20250514",
     max_tokens: int = 16384,
     thinking: dict[str, Any] | None = None,
+    raise_on_error: bool = False,
 ) -> AsyncIterator[QueryEvent]:
     """Stream a response from the Claude API and yield QueryEvents.
 
@@ -55,6 +57,21 @@ async def stream_response(
     Yields:
         QueryEvent instances (TextDelta, ToolUseStart, etc.).
     """
+    from cc.tracing.span import SpanContext, _emit_span, _exporters
+
+    # Start LLM tracing span (non-context-manager to avoid re-indenting entire function)
+    _llm_span = SpanContext(name="llm.call", attributes={"model": model, "max_tokens": max_tokens})
+
+    def _finalize_span(error: str | None = None) -> None:
+        if error is not None:
+            _llm_span.error = error
+        else:
+            _llm_span.set_attribute("input_tokens", usage.input_tokens)
+            _llm_span.set_attribute("output_tokens", usage.output_tokens)
+            _llm_span.set_attribute("stop_reason", stop_reason)
+        _llm_span.end_time = time.perf_counter()
+        if _exporters:
+            _emit_span(_llm_span)
     # Build request parameters
     params: dict[str, Any] = {
         "model": model,
@@ -192,6 +209,10 @@ async def stream_response(
             if isinstance(error_info, dict):
                 error_type = error_info.get("type", "")
 
+        _finalize_span(str(e))
+        if raise_on_error:
+            raise
+
         yield ErrorEvent(
             message=str(e),
             is_recoverable=e.status_code in (429, 529) or error_type == "overloaded_error",
@@ -199,7 +220,12 @@ async def stream_response(
         return
 
     except anthropic.APIConnectionError as e:
+        _finalize_span(str(e))
+        if raise_on_error:
+            raise
         yield ErrorEvent(message=f"Connection error: {e}", is_recoverable=True)
         return
+
+    _finalize_span()
 
     yield TurnComplete(stop_reason=stop_reason, usage=usage)

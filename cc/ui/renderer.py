@@ -1,8 +1,4 @@
-"""Terminal UI renderer using Rich.
-
-Corresponds to TS: components/ + screens/ (reimplemented with Rich).
-Consumes QueryEvent stream and renders to terminal.
-"""
+"""Terminal UI renderer using Rich."""
 
 from __future__ import annotations
 
@@ -15,66 +11,19 @@ if TYPE_CHECKING:
     from cc.core.events import QueryEvent
 
 console = Console()
+_cli_transport = None
 
 
 def render_event(event: QueryEvent) -> None:
-    """Render a single query event to the terminal."""
-    from cc.core.events import (
-        CompactOccurred,
-        ErrorEvent,
-        TextDelta,
-        ThinkingDelta,
-        ToolResultReady,
-        ToolUseStart,
-        TurnComplete,
-    )
+    """Render a QueryEvent via the standardized transport layer."""
+    global _cli_transport
+    from cc.events import from_query_event
+    from cc.transport.cli import CliTransport
 
-    if isinstance(event, TextDelta):
-        console.print(event.text, end="", highlight=False)
+    if _cli_transport is None:
+        _cli_transport = CliTransport()
 
-    elif isinstance(event, ThinkingDelta):
-        console.print(Text(event.text, style="dim"), end="")
-
-    elif isinstance(event, ToolUseStart):
-        console.print()
-        console.print(
-            Text(f"  [{event.tool_name}] ", style="bold cyan"),
-            end="",
-        )
-        # Show brief input summary
-        input_preview = str(event.input)
-        if len(input_preview) > 120:
-            input_preview = input_preview[:120] + "..."
-        console.print(Text(input_preview, style="dim"))
-
-    elif isinstance(event, ToolResultReady):
-        if event.is_error:
-            console.print(Text(f"  Error: {event.content[:200]}", style="red"))
-        else:
-            preview = event.content[:200]
-            if len(event.content) > 200:
-                preview += "..."
-            console.print(Text(f"  {preview}", style="dim green"))
-
-    elif isinstance(event, CompactOccurred):
-        console.print()
-        console.print(Text("  [Context compacted]", style="bold yellow"))
-
-    elif isinstance(event, TurnComplete):
-        if event.stop_reason == "end_turn":
-            console.print()  # Final newline after text
-        usage = event.usage
-        if usage.input_tokens > 0 or usage.output_tokens > 0:
-            console.print(
-                Text(
-                    f"  ({usage.input_tokens} in / {usage.output_tokens} out tokens)",
-                    style="dim",
-                )
-            )
-
-    elif isinstance(event, ErrorEvent):
-        console.print()
-        console.print(Text(f"Error: {event.message}", style="bold red"))
+    _cli_transport.handle_event(from_query_event(event))
 
 
 def print_welcome() -> None:

@@ -72,6 +72,7 @@ async def compact_messages(
     # Generate summary via API
     from cc.core.events import TextDelta, TurnComplete
     from cc.models.messages import normalize_messages_for_api
+    from cc.tracing import trace_span
 
     summary_messages: list[Message] = [
         UserMessage(content=f"Summarize this conversation:\n\n{conversation_text}"),
@@ -79,19 +80,21 @@ async def compact_messages(
     api_messages = normalize_messages_for_api(summary_messages)
 
     summary_parts: list[str] = []
-    try:
-        async for event in call_model(
-            messages=api_messages,
-            system=COMPACT_SYSTEM_PROMPT,
-            tools=None,
-        ):
-            if isinstance(event, TextDelta):
-                summary_parts.append(event.text)
-            elif isinstance(event, TurnComplete):
-                break
-    except Exception as e:
-        logger.warning("Compact failed: %s", e)
-        return messages  # Return original on failure
+    async with trace_span("compact", before_messages=len(old_messages), keep_messages=keep_count) as span:
+        try:
+            async for event in call_model(
+                messages=api_messages,
+                system=COMPACT_SYSTEM_PROMPT,
+                tools=None,
+            ):
+                if isinstance(event, TextDelta):
+                    summary_parts.append(event.text)
+                elif isinstance(event, TurnComplete):
+                    break
+        except Exception as e:
+            logger.warning("Compact failed: %s", e)
+            span.set_attribute("success", False)
+            return messages  # Return original on failure
 
     summary = "".join(summary_parts)
     if not summary.strip():
@@ -117,6 +120,27 @@ def should_auto_compact(
 
     threshold = context_window - AUTO_COMPACT_BUFFER
     return estimated_tokens >= threshold
+
+
+def compression_made_progress(
+    original_message_count: int,
+    compacted_message_count: int,
+    original_tokens: int,
+    compacted_tokens: int,
+    *,
+    token_reduction_ratio: float = 0.95,
+) -> bool:
+    """Return whether compaction made meaningful progress.
+
+    Inspired by Hermes ``_compression_made_progress`` (turn_context.py):
+    count reduction counts, and token reduction below the ratio threshold
+    also counts when message count stays the same (e.g. giant tool output summarized).
+    """
+    if compacted_message_count < original_message_count:
+        return True
+    if original_tokens <= 0:
+        return False
+    return compacted_tokens < int(original_tokens * token_reduction_ratio)
 
 
 def _messages_to_text(messages: list[Message]) -> str:

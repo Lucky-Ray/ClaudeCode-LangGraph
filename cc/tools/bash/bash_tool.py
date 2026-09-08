@@ -5,18 +5,20 @@ Corresponds to TS: tools/BashTool/BashTool.tsx.
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import logging
 from typing import Any
 
+from cc.tools.bash.backend import (
+    BashExecutionBackend,
+    DEFAULT_TIMEOUT_MS,
+    clamp_timeout_ms,
+    run_bash_command,
+)
 from cc.tools.base import Tool, ToolResult, ToolSchema
 
 logger = logging.getLogger(__name__)
 
 BASH_TOOL_NAME = "Bash"
-MAX_OUTPUT_BYTES = 200_000  # 200KB output cap
-DEFAULT_TIMEOUT_MS = 120_000  # 2 minutes
 
 # Read-only single-word commands
 _READ_ONLY_SINGLE = frozenset([
@@ -38,8 +40,13 @@ class BashTool(Tool):
     Corresponds to TS: tools/BashTool/BashTool.tsx.
     """
 
-    def __init__(self, cwd: str | None = None) -> None:
+    def __init__(
+        self,
+        cwd: str | None = None,
+        backend: BashExecutionBackend | None = None,
+    ) -> None:
         self._cwd = cwd
+        self._backend = backend
 
     def get_name(self) -> str:
         return BASH_TOOL_NAME
@@ -83,54 +90,15 @@ class BashTool(Tool):
 
     async def execute(self, tool_input: dict[str, Any]) -> ToolResult:
         command: str = tool_input.get("command", "")
-        timeout_ms: int = min(tool_input.get("timeout", DEFAULT_TIMEOUT_MS), 600_000)
-        timeout_s = timeout_ms / 1000.0
+        timeout_ms = clamp_timeout_ms(tool_input.get("timeout", DEFAULT_TIMEOUT_MS))
 
         if not command.strip():
             return ToolResult(content="Error: empty command", is_error=True)
 
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self._cwd,
-            )
-
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout_s
-                )
-            except TimeoutError:
-                # Try graceful shutdown first
-                try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
-                except (TimeoutError, ProcessLookupError):
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                return ToolResult(
-                    content=f"Command timed out after {timeout_ms}ms",
-                    is_error=True,
-                )
-
-            stdout = stdout_bytes.decode("utf-8", errors="replace")
-            stderr = stderr_bytes.decode("utf-8", errors="replace")
-
-            # Truncate if too large
-            output = stdout
-            if stderr:
-                output = f"{stdout}\n{stderr}" if stdout else stderr
-
-            if len(output.encode("utf-8")) > MAX_OUTPUT_BYTES:
-                truncated = output[:MAX_OUTPUT_BYTES // 4]  # rough char estimate
-                output = f"{truncated}\n\n... (output truncated, exceeded {MAX_OUTPUT_BYTES} bytes)"
-
-            exit_code = proc.returncode or 0
-            if exit_code != 0:
-                output = f"{output}\n\nExit code: {exit_code}" if output else f"Exit code: {exit_code}"
-
-            return ToolResult(content=output or "(no output)", is_error=exit_code != 0)
-
-        except Exception as e:
-            return ToolResult(content=f"Error executing command: {e}", is_error=True)
+        content, is_error = await run_bash_command(
+            command,
+            cwd=self._cwd,
+            timeout_ms=timeout_ms,
+            backend=self._backend,
+        )
+        return ToolResult(content=content, is_error=is_error)

@@ -1,0 +1,22 @@
+name: security_audit
+description: "安全审计专用策略，只读模式"
+
+scope:
+  allow_paths: ["**"]
+  deny_paths: []
+
+tool_guards:
+  bash:
+    deny_patterns: ["*"]
+    allow_patterns: ["ls", "cat", "grep", "find"]
+  file_write:
+    deny_patterns: ["*"]
+    allow_patterns: []
+  file_edit:
+    deny_patterns: ["*"]
+    allow_patterns: []
+
+resource_guards:
+  max_tokens_per_execution: null
+  max_turns: null
+  max_file_writes: null

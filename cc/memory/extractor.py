@@ -73,6 +73,27 @@ Important:
 - Do not duplicate information that already exists in the provided existing memories."""
 
 
+def _update_user_profile(content: str) -> None:
+    """Parse user-type memory content and update UserProfileCache (fire-and-forget)."""
+    try:
+        from cc.cache.user_profile import UserProfileCache, extract_preferences
+        from cc.config import get_config
+
+        cfg = get_config()
+        if not cfg.user_profile_cache_enabled:
+            return
+
+        cache = UserProfileCache(redis_url=cfg.redis_url)
+        if not cache.available:
+            return
+
+        user_id = cfg.user_id or "default"
+        cache.update_from_content(user_id, content)
+        logger.debug("Updated user profile from memory content")
+    except Exception as exc:
+        logger.debug("User profile update failed (non-critical): %s", exc)
+
+
 async def extract_memories(
     messages: list[Message],
     cwd: str,
@@ -165,10 +186,29 @@ Analyze the above and extract any memories worth saving."""
         for mem in memories:
             name = mem.get("name", "")
             content = mem.get("content", "")
+            mtype = mem.get("type", "")
             if name and content:
+                # Batch 33: Dedup check before saving
+                try:
+                    from cc.memory.scope import build_scope
+                    from cc.config import get_config as _get_config
+                    _cfg = _get_config()
+                    scope = build_scope(_cfg.user_id, cwd)
+                    from cc.memory.deduplicator import is_duplicate, compute_content_hash
+                    dup, reason = await is_duplicate(content, scope)
+                    if dup:
+                        logger.info("Skipping duplicate memory '%s': %s", name, reason)
+                        continue
+                except Exception as exc:
+                    logger.debug("Dedup check failed (non-blocking): %s", exc)
+
                 save_memory(cwd, name, content, claude_dir=claude_dir)
                 saved_names.append(name)
                 logger.info("Saved memory: %s", name)
+
+                # Batch 38: Parse user-type memories into structured preferences
+                if mtype == "user":
+                    _update_user_profile(content)
 
     except (json.JSONDecodeError, KeyError, IndexError) as e:
         logger.debug("Could not parse extraction response: %s", e)

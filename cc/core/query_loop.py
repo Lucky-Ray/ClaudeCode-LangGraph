@@ -60,6 +60,8 @@ async def query_loop(
     auto_compact_fn: Callable[..., object] | None = None,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     hooks: Sequence[object] | None = None,  # Sequence[HookConfig] at runtime
+    interrupt_manager: object | None = None,  # Optional InterruptManager for HITL
+    require_approval_tools: set[str] | None = None,  # Tool names needing approval
 ) -> AsyncIterator[QueryEvent]:
     """Execute the core conversation loop.
 
@@ -234,6 +236,49 @@ async def query_loop(
         # FIX (check.md #4): Check tool_use_blocks presence, not just stop_reason.
         # TS: src/query.ts:554-557 explicitly notes stop_reason=="tool_use" is unreliable.
         if tool_use_blocks:
+            # HITL: Check if any tools require human approval before execution
+            if interrupt_manager and require_approval_tools:
+                from cc.hitl.contract import InterruptRequest
+                blocked_tools = [
+                    tb for tb in tool_use_blocks
+                    if tb.name in require_approval_tools
+                ]
+                if blocked_tools:
+                    tool_names = ", ".join(tb.name for tb in blocked_tools)
+                    try:
+                        response = await interrupt_manager.request_input(
+                            InterruptRequest(
+                                question=f"Approve execution of: {tool_names}?",
+                                choices=["approve", "deny"],
+                                metadata={
+                                    "tools": [
+                                        {"name": tb.name, "id": tb.id}
+                                        for tb in blocked_tools
+                                    ]
+                                },
+                            )
+                        )
+                        if response.value.lower() != "approve":
+                            # User denied — skip blocked tools, provide feedback
+                            denied_ids = {tb.id for tb in blocked_tools}
+                            tool_use_blocks = [
+                                tb for tb in tool_use_blocks
+                                if tb.id not in denied_ids
+                            ]
+                            # Add denial results for blocked tools
+                            for tb in blocked_tools:
+                                messages.append(UserMessage(content=[
+                                    ToolResultBlock(
+                                        tool_use_id=tb.id,
+                                        content=f"Tool '{tb.name}' execution denied by user.",
+                                        is_error=True,
+                                    )
+                                ]))
+                            if not tool_use_blocks:
+                                continue  # All tools were denied
+                    except Exception as e:
+                        logger.warning("HITL approval request failed: %s", e)
+
             from cc.tools.orchestration import run_tools
 
             tool_results = await run_tools(tool_use_blocks, tools, hooks=hooks)  # type: ignore[arg-type]

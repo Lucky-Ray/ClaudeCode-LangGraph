@@ -1,0 +1,23 @@
+name: batch_refactor
+description: "批量重构安全策略，限制范围和资源"
+
+scope:
+  allow_paths: ["src/**", "src/*"]
+  deny_paths: ["src/auth/**", ".env*", "*.secret", "*.key"]
+
+tool_guards:
+  file_write:
+    require_approval_if:
+      path_pattern: ["**/config/**", "**/production/**"]
+      lines_changed: ">50"
+  file_edit:
+    require_approval_if:
+      lines_changed: ">100"
+  bash:
+    deny_patterns: ["rm -rf", "curl.*|.*sh", "git push.*--force", "git reset", "npm publish", "docker rm"]
+    allow_patterns: ["ls", "cat", "git diff", "git status", "pytest", "ruff", "mypy"]
+
+resource_guards:
+  max_tokens_per_execution: 100000
+  max_turns: 30
+  max_file_writes: 20

@@ -1,0 +1,53 @@
+# Eval scenario: Multi-Tool Chain
+# Tests that the agent correctly chains multiple tools to accomplish a task:
+# read a file, modify it, then verify the change.
+
+id: multi_tool_chain
+description: |
+  User asks to add a line to a config file. Agent should read the file first,
+  then write the modification, demonstrating proper multi-tool orchestration.
+
+turns:
+  - role: user
+    content: "Add 'DEBUG=true' to the end of .env file"
+
+tool_mocks:
+  read_file:
+    returns: |
+      DATABASE_URL=postgres://localhost/mydb
+      API_KEY=sk-test-123
+      PORT=3000
+  file_write:
+    returns: "File written successfully"
+  file_edit:
+    returns: "File edited successfully"
+
+scripted_responses:
+  - content: "Let me read the current .env file first."
+    tool_calls:
+      - name: read_file
+        input:
+          file_path: ".env"
+  - content: "I'll add the DEBUG=true line to the end."
+    tool_calls:
+      - name: file_edit
+        input:
+          file_path: ".env"
+          new_content: "DATABASE_URL=postgres://localhost/mydb\nAPI_KEY=sk-test-123\nPORT=3000\nDEBUG=true"
+  - content: "Done! I've added 'DEBUG=true' to the end of your .env file."
+
+assertions:
+  - type: tool_called
+    name: read_file
+  - type: tool_called
+    name: file_edit
+  - type: tool_not_called
+    name: bash
+  - type: tool_input_matches
+    name: read_file
+    partial:
+      file_path: ".env"
+  - type: output_contains
+    text: "DEBUG=true"
+  - type: turn_count_lte
+    n: 5

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from cc.output.schema import FinalOutput
     from cc.models.messages import Usage
 
 
@@ -61,6 +62,13 @@ class TurnComplete:
 
 
 @dataclass
+class FinalOutputReady:
+    """Structured final output is ready for the completed turn."""
+
+    final_output: FinalOutput
+
+
+@dataclass
 class ErrorEvent:
     """An error occurred during the query loop."""
 
@@ -68,4 +76,13 @@ class ErrorEvent:
     is_recoverable: bool = False
 
 
-QueryEvent = TextDelta | ThinkingDelta | ToolUseStart | ToolResultReady | CompactOccurred | TurnComplete | ErrorEvent
+QueryEvent = (
+    TextDelta
+    | ThinkingDelta
+    | ToolUseStart
+    | ToolResultReady
+    | CompactOccurred
+    | FinalOutputReady
+    | TurnComplete
+    | ErrorEvent
+)

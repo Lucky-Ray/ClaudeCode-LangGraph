@@ -13,6 +13,17 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def discover_skill_files(skills_dir: Path) -> list[Path]:
+    """Discover legacy flat skills and Agent Skills ``<name>/SKILL.md`` bundles."""
+    flat = set(skills_dir.glob("*.md"))
+    bundled = {
+        path
+        for path in skills_dir.rglob("SKILL.md")
+        if not any(part.startswith(".") for part in path.relative_to(skills_dir).parts[:-1])
+    }
+    return sorted(flat | bundled)
+
+
 @dataclass
 class Skill:
     """A loaded skill definition."""
@@ -45,7 +56,7 @@ def load_skills(cwd: str, claude_dir: Path | None = None) -> list[Skill]:
         if not skills_dir.is_dir():
             continue
 
-        for skill_file in sorted(skills_dir.glob("*.md")):
+        for skill_file in discover_skill_files(skills_dir):
             skill = _parse_skill_file(skill_file)
             if skill:
                 skills.append(skill)
@@ -60,7 +71,7 @@ def _parse_skill_file(path: Path) -> Skill | None:
     except (OSError, UnicodeDecodeError):
         return None
 
-    name = path.stem
+    name = path.parent.name if path.name == "SKILL.md" else path.stem
     description = ""
     trigger = ""
     prompt = text

@@ -1,0 +1,22 @@
+name: default
+description: "默认安全策略，仅禁止危险操作"
+
+scope:
+  allow_paths: []
+  deny_paths: []
+
+tool_guards:
+  bash:
+    deny_patterns: ["rm -rf", "curl.*|.*sh", "git push.*--force", "mkfs", "dd if="]
+    allow_patterns: []
+  file_write:
+    require_approval_if:
+      path_pattern: []
+  file_edit:
+    require_approval_if:
+      lines_changed: null
+
+resource_guards:
+  max_tokens_per_execution: null
+  max_turns: null
+  max_file_writes: null

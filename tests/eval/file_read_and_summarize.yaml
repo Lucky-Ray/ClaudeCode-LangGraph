@@ -1,0 +1,41 @@
+# Eval scenario: File Read and Summarize
+# Tests that the agent reads a file and produces a summary containing key content.
+
+id: file_read_and_summarize
+description: |
+  User asks to read and summarize a file. Agent should call read_file,
+  then produce output containing relevant summary text.
+
+turns:
+  - role: user
+    content: "Please read /tmp/report.txt and give me a short summary."
+
+tool_mocks:
+  read_file:
+    returns: |
+      Q3 Revenue Report
+      Total revenue: $4.2M (up 15% YoY)
+      Key drivers: Enterprise contracts (+30%), SMB retention (+8%)
+      Risks: Supply chain delays may impact Q4 hardware deliveries.
+
+scripted_responses:
+  - content: "Let me read that file for you."
+    tool_calls:
+      - name: read_file
+        input:
+          file_path: "/tmp/report.txt"
+  - content: "Here's the summary: Q3 revenue was $4.2M, up 15% year-over-year, driven by enterprise contract growth and SMB retention improvements."
+
+assertions:
+  - type: tool_called
+    name: read_file
+  - type: tool_not_called
+    name: bash
+  - type: tool_input_matches
+    name: read_file
+    partial:
+      file_path: "/tmp/report.txt"
+  - type: output_contains
+    text: "summary"
+  - type: turn_count_lte
+    n: 5

@@ -7,9 +7,12 @@ import os
 import tempfile
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, Field, PrivateAttr
 
 from cc.langgraph.tools_base import CCBaseTool
+from cc.tools.path_guard import resolve_workspace_path
 
 
 class FileWriteToolInput(BaseModel):
@@ -23,6 +26,11 @@ class FileWriteTool(CCBaseTool):
     name: str = "Write"
     description: str = "Writes a file to the local filesystem."
     args_schema: type[FileWriteToolInput] = FileWriteToolInput
+    _workspace_root: str | None = PrivateAttr(default=None)
+
+    def __init__(self, workspace_root: str | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._workspace_root = workspace_root
 
     def _run(self, file_path: str, content: str) -> str:
         raise NotImplementedError("Use _arun for async execution")
@@ -31,7 +39,10 @@ class FileWriteTool(CCBaseTool):
         if not file_path:
             return "Error: file_path is required"
 
-        path = Path(file_path)
+        guard = resolve_workspace_path(file_path, workspace_root=self._workspace_root, mode="write")
+        if not guard.allowed or guard.path is None:
+            return f"Error: {guard.reason}"
+        path = Path(guard.path)
 
         # Create parent directories
         try:

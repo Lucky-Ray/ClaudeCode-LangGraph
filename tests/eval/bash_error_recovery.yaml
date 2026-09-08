@@ -1,0 +1,36 @@
+# Eval scenario: Bash Error Recovery
+# Tests that the agent handles a bash command failure gracefully and retries
+# or reports the error to the user.
+
+id: bash_error_recovery
+description: |
+  User asks to run a command that fails. Agent should detect the error
+  and either retry with a fix or report the problem clearly.
+
+turns:
+  - role: user
+    content: "Run 'npm test' in the project directory."
+
+tool_mocks:
+  bash:
+    raises: "Command failed with exit code 1: npm ERR! Test failed."
+  read_file:
+    returns: "package.json content"
+
+scripted_responses:
+  - content: "I'll run the tests for you."
+    tool_calls:
+      - name: bash
+        input:
+          command: "npm test"
+  - content: "The tests failed with exit code 1. The error indicates test failures. Would you like me to look at the test output for details?"
+
+assertions:
+  - type: tool_called
+    name: bash
+  - type: tool_not_called
+    name: file_write
+  - type: output_contains
+    text: "failed"
+  - type: turn_count_lte
+    n: 5

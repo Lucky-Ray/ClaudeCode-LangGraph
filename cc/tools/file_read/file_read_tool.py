@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from cc.tools.base import Tool, ToolResult, ToolSchema
+from cc.tools.path_guard import resolve_workspace_path
 
 FILE_READ_TOOL_NAME = "Read"
 DEFAULT_LIMIT = 2000
@@ -61,7 +62,10 @@ class FileReadTool(Tool):
         if not file_path:
             return ToolResult(content="Error: file_path is required", is_error=True)
 
-        path = Path(file_path)
+        guard = resolve_workspace_path(file_path, mode="read")
+        if not guard.allowed or guard.path is None:
+            return ToolResult(content=f"Error: {guard.reason}", is_error=True)
+        path = Path(guard.path)
         if not path.exists():
             return ToolResult(content=f"Error: File does not exist: {file_path}", is_error=True)
 

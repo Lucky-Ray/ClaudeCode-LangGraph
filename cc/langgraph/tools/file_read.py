@@ -10,9 +10,10 @@ import mimetypes
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from cc.langgraph.tools_base import CCBaseTool
+from cc.tools.path_guard import resolve_workspace_path
 
 FILE_READ_TOOL_NAME = "Read"
 DEFAULT_LIMIT = 2000
@@ -31,6 +32,11 @@ class FileReadTool(CCBaseTool):
     name: str = FILE_READ_TOOL_NAME
     description: str = "Reads a file from the local filesystem."
     args_schema: type[FileReadToolInput] = FileReadToolInput
+    _workspace_root: str | None = PrivateAttr(default=None)
+
+    def __init__(self, workspace_root: str | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._workspace_root = workspace_root
 
     def is_concurrency_safe(self, tool_input: dict[str, Any]) -> bool:
         return True  # Reading is always safe
@@ -42,7 +48,10 @@ class FileReadTool(CCBaseTool):
         if not file_path:
             return "Error: file_path is required"
 
-        path = Path(file_path)
+        guard = resolve_workspace_path(file_path, workspace_root=self._workspace_root, mode="read")
+        if not guard.allowed or guard.path is None:
+            return f"Error: {guard.reason}"
+        path = Path(guard.path)
         if not path.exists():
             return f"Error: File does not exist: {file_path}"
 

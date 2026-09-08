@@ -23,12 +23,23 @@ def route_after_compact_check(state: AgentState) -> str:
     context_window = state.get("context_window", 200_000)
     compact_consecutive_failures = state.get("compact_consecutive_failures", 0)
 
-    estimated_tokens = estimate_messages_tokens(
-        [m.to_api_dict() if hasattr(m, "to_api_dict") else str(m) for m in messages]
-    )
+    api_msgs = []
+    for m in messages:
+        if hasattr(m, "to_api_dict"):
+            api_msgs.append(m.to_api_dict())
+        elif hasattr(m, "content"):
+            api_msgs.append({"role": getattr(m, "type", "unknown"), "content": m.content if isinstance(m.content, str) else str(m.content)})
+        else:
+            api_msgs.append({"role": "unknown", "content": str(m)})
+    estimated_tokens = estimate_messages_tokens(api_msgs)
 
     if should_auto_compact(estimated_tokens, context_window, compact_consecutive_failures):
         return "compact"
+
+    # Route to rag_retrieval if enabled, otherwise directly to agent
+    rag_mode = state.get("rag_memory_mode", "full")
+    if rag_mode != "full":
+        return "rag_retrieval"
 
     return "agent"
 

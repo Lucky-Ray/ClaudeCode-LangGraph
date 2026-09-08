@@ -1,54 +1,49 @@
-"""QueryEvent-to-SSE serialization bridge.
+"""QueryEvent-to-SSE serialization bridge via the transport layer.
 
-Converts the AsyncIterator[QueryEvent] from stream_graph_events() into
-SSE frames that the frontend can consume via EventSource or fetch.
-
-Each SSE frame follows the standard format:
-    event: <event_type>\\n
-    data: <json_payload>\\n
-    \\n
+The SSE data payload is flattened from HarnessEvent so the frontend
+can read it directly (e.g. data.text, data.tool_name) without
+unpacking a nested payload field.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
-from cc.core.events import (
-    CompactOccurred,
-    ErrorEvent,
-    QueryEvent,
-    TextDelta,
-    ThinkingDelta,
-    ToolResultReady,
-    ToolUseStart,
-    TurnComplete,
-)
+from cc.core.events import QueryEvent
+from cc.events import from_query_event
 
-_EVENT_TYPE_MAP: dict[type, str] = {
-    TextDelta: "text_delta",
-    ThinkingDelta: "thinking_delta",
-    ToolUseStart: "tool_use_start",
-    ToolResultReady: "tool_result_ready",
-    CompactOccurred: "compact_occurred",
-    TurnComplete: "turn_complete",
-    ErrorEvent: "error_event",
+# Map HarnessEvent kind values to frontend-expected event type names.
+# The frontend store uses: text_delta, thinking_delta, tool_use_start,
+# tool_result_ready, turn_complete, compact_occurred, error_event.
+_KIND_TO_SSE_TYPE = {
+    "text_delta": "text_delta",
+    "thinking_delta": "thinking_delta",
+    "tool_start": "tool_use_start",
+    "tool_result": "tool_result_ready",
+    "final_output": "final_output",
+    "turn_complete": "turn_complete",
+    "compact_occurred": "compact_occurred",
+    "error": "error_event",
+    "input_required": "input_required",
 }
 
 
-def event_to_sse(event: QueryEvent) -> dict[str, Any]:
-    """Convert a QueryEvent to an SSE-compatible dict with type and data."""
-    event_type = _EVENT_TYPE_MAP.get(type(event), "unknown")
-    payload = asdict(event)
-    return {"type": event_type, "data": payload}
-
-
 async def event_stream_to_sse(event_stream: AsyncIterator[QueryEvent]) -> AsyncIterator[str]:
-    """Convert an async QueryEvent stream into SSE-formatted strings.
+    """Convert a QueryEvent stream into SSE-formatted strings.
 
-    Yields one SSE frame per QueryEvent, ready to be sent via StreamingResponse.
+    Each SSE frame has:
+      event: <frontend-expected type name>
+      data: <flattened payload JSON>
+
+    The payload is extracted from the HarnessEvent and sent directly,
+    so the frontend handleEvent can read data.text, data.tool_name etc.
+    without nesting.
     """
-    async for event in event_stream:
-        frame = event_to_sse(event)
-        yield f"event: {frame['type']}\ndata: {json.dumps(frame['data'], ensure_ascii=False)}\n\n"
+    async for query_event in event_stream:
+        harness_event = from_query_event(query_event)
+        sse_type = _KIND_TO_SSE_TYPE.get(harness_event.kind.value, harness_event.kind.value)
+        # Flatten: send payload directly, not the full HarnessEvent envelope
+        payload = harness_event.payload
+        yield f"event: {sse_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"

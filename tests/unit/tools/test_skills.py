@@ -16,7 +16,7 @@ class TestLoadSkills:
             "---\nname: commit\ndescription: Create a git commit\n---\n"
             "Analyze changes and create a commit with a descriptive message."
         )
-        skills = load_skills(str(tmp_path))
+        skills = load_skills(str(tmp_path), claude_dir=tmp_path / "global-claude")
         assert len(skills) == 1
         assert skills[0].name == "commit"
         assert "descriptive message" in skills[0].prompt
@@ -25,7 +25,7 @@ class TestLoadSkills:
         skills_dir = tmp_path / ".claude" / "skills"
         skills_dir.mkdir(parents=True)
         (skills_dir / "review.md").write_text("Review the code for bugs and issues.")
-        skills = load_skills(str(tmp_path))
+        skills = load_skills(str(tmp_path), claude_dir=tmp_path / "global-claude")
         assert len(skills) == 1
         assert skills[0].name == "review"
         assert "bugs" in skills[0].prompt
@@ -34,12 +34,25 @@ class TestLoadSkills:
         skills_dir = tmp_path / ".claude" / "skills"
         skills_dir.mkdir(parents=True)
         (skills_dir / "empty.md").write_text("")
-        skills = load_skills(str(tmp_path))
+        skills = load_skills(str(tmp_path), claude_dir=tmp_path / "global-claude")
         assert len(skills) == 0
 
     def test_no_skills_dir(self, tmp_path: Path) -> None:
-        skills = load_skills(str(tmp_path))
+        skills = load_skills(str(tmp_path), claude_dir=tmp_path / "global-claude")
         assert skills == []
+
+    def test_load_agent_skill_bundle(self, tmp_path: Path) -> None:
+        skill_dir = tmp_path / ".claude" / "skills" / "review"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: review\ndescription: Review code\n---\nCheck behavior and risks.",
+            encoding="utf-8",
+        )
+
+        skills = load_skills(str(tmp_path), claude_dir=tmp_path / "global-claude")
+
+        assert len(skills) == 1
+        assert skills[0].name == "review"
 
     def test_get_skill_by_name(self) -> None:
         skills = [

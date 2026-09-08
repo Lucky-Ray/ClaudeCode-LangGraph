@@ -14,12 +14,15 @@ from typing import Any, AsyncIterator
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
+from cc.core.events import QueryEvent
 from cc.langgraph.adapters import from_lc_messages
 from cc.langgraph.stream_bridge import stream_graph_events
+from cc.hitl import extract_pending_interrupt_question
 from cc.server.dependencies import AppState, get_app_state
 from cc.server.models import InterruptStatus, QueryRequest, ResumeRequest
 from cc.server.sse import event_stream_to_sse
 from cc.server.session_manager import SessionManager
+from cc.server.session_recording import create_session_recorder
 
 logger = logging.getLogger(__name__)
 
@@ -53,28 +56,46 @@ async def stream_query(
     """
     _require_api_key(state)
     mgr = SessionManager(state)
-    mgr.record_history(req.session_id, req.message)
-    initial_state = mgr.build_initial_state(req.session_id, req.message)
-    config = mgr.build_config(req.session_id)
+    if not req.regenerate:
+        mgr.record_history(req.session_id, req.message)
+    initial_state = mgr.build_initial_state(
+        req.session_id, req.message, regenerate=req.regenerate,
+    )
+    config = mgr.build_config(req.session_id, fresh=True)
+
+    # Track the final graph state for saving
+    final_messages: list[Any] = []
+
+    # Session recording
+    recorder = create_session_recorder(state.session_recording_mode)
+    if recorder.is_recording():
+        recorder.record_user_input(req.message, session_id=req.session_id)
 
     async def event_generator() -> AsyncIterator[str]:
+        event_count = 0
         try:
-            async for sse_frame in event_stream_to_sse(
-                stream_graph_events(state.graph, initial_state, config),
-            ):
-                yield sse_frame
+            logger.info("Starting stream for session %s, thread_id=%s", req.session_id, config["configurable"]["thread_id"])
+            async for query_event in stream_graph_events(state.graph, initial_state, config, final_messages=final_messages):
+                # Record event for session recording
+                if recorder.is_recording():
+                    recorder.record_query_event(req.session_id, query_event)
+                # Convert to SSE frame
+                async for sse_frame in event_stream_to_sse(_single_event(query_event)):
+                    event_count += 1
+                    yield sse_frame
         except Exception as e:
-            logger.error("Stream error: %s", e)
-            from cc.core.events import ErrorEvent
-
-            err = ErrorEvent(message=str(e), is_recoverable=False)
-            frame = {"type": "error_event", "data": {"message": str(e), "is_recoverable": False}}
+            logger.error("Stream error for session %s after %d events: %s", req.session_id, event_count, e)
             import json
 
-            yield f"event: error_event\ndata: {json.dumps(frame['data'], ensure_ascii=False)}\n\n"
+            yield f"event: error_event\ndata: {json.dumps({'message': str(e), 'is_recoverable': False}, ensure_ascii=False)}\n\n"
+
+        logger.info("Stream completed for session %s: %d events", req.session_id, event_count)
 
         # Auto-save session after stream completes
-        _save_graph_state(state, config, mgr, req.session_id)
+        _save_after_stream(state, config, mgr, req.session_id, initial_state, final_messages=final_messages)
+
+        # Close recording file for this session
+        recorder.close_session(req.session_id)
 
     return StreamingResponse(
         event_generator(),
@@ -92,35 +113,39 @@ async def resume_query(
     req: ResumeRequest,
     state: AppState = Depends(get_app_state),
 ) -> StreamingResponse:
-    """Resume a graph that was interrupted by AskUserQuestionTool.
-
-    Accepts the session ID and the user's answer. Returns an SSE stream
-    continuing from where the graph left off.
-    """
+    """Resume a graph that was interrupted by AskUserQuestionTool."""
     _require_api_key(state)
     from langgraph.types import Command
 
     mgr = SessionManager(state)
-    config = mgr.build_config(req.session_id)
+    config = mgr.build_config(req.session_id, fresh=False)
+    final_messages: list[Any] = []
+
+    # Session recording for resume (record user's answer)
+    recorder = create_session_recorder(state.session_recording_mode)
+    if recorder.is_recording():
+        recorder.record_user_input(req.answer, session_id=req.session_id)
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            async for sse_frame in event_stream_to_sse(
-                stream_graph_events(
-                    state.graph,
-                    input_data=Command(resume=req.answer),
-                    config=config,
-                ),
+            async for query_event in stream_graph_events(
+                state.graph,
+                input_data=Command(resume=req.answer),
+                config=config,
+                final_messages=final_messages,
             ):
-                yield sse_frame
+                if recorder.is_recording():
+                    recorder.record_query_event(req.session_id, query_event)
+                async for sse_frame in event_stream_to_sse(_single_event(query_event)):
+                    yield sse_frame
         except Exception as e:
             logger.error("Resume stream error: %s", e)
             import json
 
             yield f"event: error_event\ndata: {json.dumps({'message': str(e), 'is_recoverable': False}, ensure_ascii=False)}\n\n"
 
-        # Auto-save session after resume completes
-        _save_graph_state(state, config, mgr, req.session_id)
+        _save_after_stream(state, config, mgr, req.session_id, final_messages=final_messages)
+        recorder.close_session(req.session_id)
 
     return StreamingResponse(
         event_generator(),
@@ -138,42 +163,59 @@ async def query_status(
     session_id: str,
     state: AppState = Depends(get_app_state),
 ) -> InterruptStatus:
-    """Check if a session's graph is interrupted (pending human input).
-
-    Returns whether the graph is paused and, if so, the question text
-    from the AskUserQuestionTool interrupt.
-    """
+    """Check if a session's graph is interrupted (pending human input)."""
     mgr = SessionManager(state)
-    config = mgr.build_config(session_id)
+    config = mgr.build_config(session_id, fresh=False)
     graph_state = state.graph.get_state(config)
-
-    if not graph_state or not graph_state.next:
-        return InterruptStatus(interrupted=False, question=None)
-
-    # Graph is paused — check for interrupt info
-    question = None
-    tasks = graph_state.tasks
-    for task in tasks:
-        if hasattr(task, "interrupts") and task.interrupts:
-            for intr in task.interrupts:
-                if isinstance(intr.value, dict) and intr.value.get("type") == "ask_user":
-                    question = intr.value.get("question", "")
-
-    return InterruptStatus(interrupted=True, question=question)
+    question = extract_pending_interrupt_question(graph_state)
+    return InterruptStatus(interrupted=question is not None, question=question)
 
 
-def _save_graph_state(
+def _save_after_stream(
     state: AppState,
     config: dict[str, Any],
     mgr: SessionManager,
     session_id: str,
+    initial_state: dict[str, Any] | None = None,
+    final_messages: list[Any] | None = None,
 ) -> None:
-    """Save session from the final graph state after a stream completes."""
+    """Save session after a stream completes.
+
+    Constructs the complete message list from initial_state (prior messages
+    + new HumanMessage) plus final_messages (AIMessage responses captured
+    during streaming). This avoids relying on get_state() which returns
+    merged checkpoint state that can contain duplicates.
+    """
     try:
+        all_lc_messages: list[Any] = []
+
+        # Start with initial state messages (prior conversation + new HumanMessage)
+        if initial_state and "messages" in initial_state:
+            all_lc_messages.extend(initial_state["messages"])
+
+        # Append captured AIMessage responses from the stream
+        if final_messages:
+            all_lc_messages.extend(final_messages)
+
+        if all_lc_messages:
+            logger.info("Saving session %s: %d messages (%d initial + %d captured)",
+                        session_id, len(all_lc_messages),
+                        len(initial_state.get("messages", [])) if initial_state else 0,
+                        len(final_messages) if final_messages else 0)
+            internal_msgs = from_lc_messages(all_lc_messages)
+            mgr.save_session(session_id, internal_msgs)
+            return
+
+        # Fallback: try checkpointer if we have no captured messages
         graph_state = state.graph.get_state(config)
         if graph_state and graph_state.values:
             lc_msgs = graph_state.values.get("messages", [])
-            internal_msgs = from_lc_messages(lc_msgs)
-            mgr.save_session(session_id, internal_msgs)
+            if lc_msgs:
+                logger.info("Saving session %s: %d messages from checkpointer (fallback)", session_id, len(lc_msgs))
+                internal_msgs = from_lc_messages(lc_msgs)
+                mgr.save_session(session_id, internal_msgs)
+                return
+
+        logger.warning("No state to save for session %s", session_id)
     except Exception as e:
         logger.warning("Failed to save session %s: %s", session_id, e)

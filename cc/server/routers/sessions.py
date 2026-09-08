@@ -14,12 +14,34 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from cc.models.messages import UserMessage
 from cc.server.dependencies import AppState, get_app_state
 from cc.server.models import SessionInfo, SessionListResponse, SessionMessagesResponse
 from cc.server.session_manager import SessionManager
-from cc.session.storage import _message_to_record
+from cc.session.jsonl_backend import _message_to_record
 
 router = APIRouter()
+
+
+def _extract_title(msgs: list | None) -> str | None:
+    """Extract a short title from the first user message."""
+    if not msgs:
+        return None
+    for msg in msgs:
+        if not isinstance(msg, UserMessage):
+            continue
+        text = ""
+        if isinstance(msg.content, str):
+            text = msg.content
+        elif isinstance(msg.content, list):
+            for block in msg.content:
+                if hasattr(block, "text"):
+                    text = block.text
+                    break
+        if text:
+            title = text.replace("\n", " ").strip()[:30]
+            return title if len(title) < len(text.replace("\n", " ").strip()) else title
+    return None
 
 
 @router.get("", response_model=SessionListResponse)
@@ -30,7 +52,11 @@ async def list_sessions_endpoint(state: AppState = Depends(get_app_state)) -> Se
     sessions = []
     for sid in session_ids:
         msgs = mgr.get_session(sid)
-        sessions.append(SessionInfo(id=sid, message_count=len(msgs) if msgs else 0))
+        sessions.append(SessionInfo(
+            id=sid,
+            message_count=len(msgs) if msgs else 0,
+            title=_extract_title(msgs),
+        ))
     return SessionListResponse(sessions=sessions)
 
 
